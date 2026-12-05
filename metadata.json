@@ -1,0 +1,6 @@
+{
+  "name": "MemoryMesh",
+  "description": "Conflict-aware long-term AI memory system",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

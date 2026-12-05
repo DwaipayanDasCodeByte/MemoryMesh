@@ -1,0 +1,11 @@
+streamlit
+networkx
+pydantic>=2.0
+google-genai
+python-dotenv
+pandas
+pytest
+streamlit-agraph
+python-dateutil
+mcp>=1.2.0
+# sentence-transformers

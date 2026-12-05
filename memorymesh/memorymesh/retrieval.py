@@ -1,0 +1,459 @@
+"""Context-aware retrieval and natural-language question answering."""
+
+import re
+import sqlite3
+from datetime import datetime
+from typing import Any, Optional
+
+from memorymesh._compat import parse_date
+from memorymesh.config import ATTRIBUTE_REGISTRY, normalize_attribute
+from memorymesh.db import get_all_entities, get_memory_by_id, get_memory_sources
+from memorymesh.entities import normalize_entity_name
+from memorymesh.graph import impact_of_change
+from memorymesh.temporal import get_as_of, get_current, get_history
+
+_SOURCE_LABELS: dict[str, str] = {
+    "config_file": "Configuration File",
+    "deploy_log": "Deploy Log",
+    "architecture_doc": "Architecture Document",
+    "engineer_note": "Engineer Note",
+    "meeting_notes": "Meeting Notes",
+    "chat_message": "Chat Message",
+    "manual_override": "Manual Override",
+}
+
+_ATTRIBUTE_LABELS: dict[str, str] = {
+    "python_version": "Python",
+    "node_version": "Node.js",
+    "postgres_version": "PostgreSQL",
+    "os": "Operating System",
+    "location": "Location",
+    "job": "Role",
+    "status": "Status",
+    "owner": "Owner",
+    "preference": "Preference",
+    "installed_package": "Installed Package",
+    "open_port": "Open Port",
+    "depends_on": "Dependency",
+}
+
+
+def _human_source(source: Optional[str]) -> str:
+    if not source:
+        return "Verified Record"
+    return _SOURCE_LABELS.get(source, source.replace("_", " ").title())
+
+
+def _human_attribute(attr: Optional[str]) -> str:
+    if not attr:
+        return "Attribute"
+    return _ATTRIBUTE_LABELS.get(attr, attr.replace("_", " ").title())
+
+
+def _human_value(attr: Optional[str], value: str) -> str:
+    if attr in ("python_version", "node_version", "postgres_version"):
+        label = _human_attribute(attr)
+        if label.lower() not in value.lower():
+            return f"{label} {value}"
+    return value
+
+
+def _human_date(ts: Optional[str]) -> str:
+    if not ts:
+        return "Unknown date"
+    try:
+        dt: datetime = parse_date(ts)
+        return dt.strftime("%B %d, %Y")
+    except Exception:  # noqa: BLE001
+        return ts
+
+
+def query_memory(
+    conn: sqlite3.Connection,
+    entity: str,
+    attribute: Optional[str] = None,
+    scope: str = "global",
+    as_of: Optional[str] = None,
+    include_plans: bool = False,
+) -> list[dict[str, Any]]:
+    """Retrieve scoped current or point-in-time memories with fallback to global."""
+    if as_of:
+        return get_as_of(
+            conn,
+            entity=entity,
+            attribute=attribute,
+            date=as_of,
+            scope=scope,
+            include_plans=include_plans,
+        )
+    return get_current(
+        conn,
+        entity=entity,
+        attribute=attribute,
+        scope=scope,
+        include_plans=include_plans,
+    )
+
+
+def _detect_entity_in_question(conn: sqlite3.Connection, question: str) -> Optional[str]:
+    q_norm = normalize_entity_name(question)
+    entities = sorted(
+        get_all_entities(conn),
+        key=lambda e: len(e["canonical_name"]),
+        reverse=True,
+    )
+    for ent in entities:
+        cand = normalize_entity_name(ent["canonical_name"])
+        if cand and cand in q_norm:
+            return ent["canonical_name"]
+        for alias in (ent.get("aliases") or "").split(","):
+            alias_norm = alias.strip()
+            if alias_norm and alias_norm in q_norm:
+                return ent["canonical_name"]
+    return None
+
+
+def _detect_attribute_in_question(question: str) -> Optional[str]:
+    q_low = question.lower()
+    for canonical, spec in ATTRIBUTE_REGISTRY.items():
+        if canonical in q_low:
+            return canonical
+        for syn in spec["synonyms"]:
+            if re.search(rf"\b{re.escape(syn)}\b", q_low):
+                return canonical
+    if re.search(r"\b(run|runs|running|version)\b", q_low):
+        return None
+    return None
+
+
+def _detect_scope_in_question(question: str, default_scope: str) -> str:
+    m = re.search(r"\b(prod|production|staging|dev|global)\b", question, re.IGNORECASE)
+    if not m:
+        return default_scope
+    raw = m.group(1).lower()
+    return "prod" if raw == "production" else raw
+
+
+def _parse_question_rules(conn: sqlite3.Connection, question: str, default_scope: str) -> dict[str, Any]:
+    q_low = question.lower()
+    entity = _detect_entity_in_question(conn, question)
+    attribute = _detect_attribute_in_question(question)
+    scope = _detect_scope_in_question(question, default_scope)
+    include_plans = bool(re.search(r"\b(plan|planned|might|considering|future)\b", q_low))
+
+    if re.search(r"\b(break|breaks|impact|depend|depends|affected|rely|relies)\b", q_low):
+        return {
+            "intent": "impact",
+            "entity": entity,
+            "attribute": attribute,
+            "scope": scope,
+            "date": None,
+            "include_plans": include_plans,
+        }
+
+    if re.search(r"\b(history|timeline|evolution|changed|over time|previous|previously)\b", q_low):
+        return {
+            "intent": "history",
+            "entity": entity,
+            "attribute": attribute,
+            "scope": scope,
+            "date": None,
+            "include_plans": include_plans,
+        }
+
+    date_match = re.search(
+        r"\b(?:in|on|as of|during|at)\s+((?:january|february|march|april|may|june|july|august|september|october|november|december|"
+        r"jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)(?:\s+\d{4})?|\d{4}-\d{2}-\d{2})\b",
+        question,
+        re.IGNORECASE,
+    )
+    if date_match:
+        return {
+            "intent": "as_of",
+            "entity": entity,
+            "attribute": attribute,
+            "scope": scope,
+            "date": date_match.group(1),
+            "include_plans": include_plans,
+        }
+
+    return {
+        "intent": "current",
+        "entity": entity,
+        "attribute": attribute,
+        "scope": scope,
+        "date": None,
+        "include_plans": include_plans,
+    }
+
+
+def _find_previous_value(conn: sqlite3.Connection, row: dict[str, Any]) -> Optional[str]:
+    supersedes_id = row.get("supersedes_id")
+    if supersedes_id:
+        prev = get_memory_by_id(conn, int(supersedes_id))
+        if prev is not None:
+            return prev.value
+    entity_name = row.get("entity_name")
+    attr = row.get("attribute")
+    if entity_name and attr:
+        hist = get_history(conn, entity_name, attr, include_rejected=False, include_plans=False)
+        for idx, item in enumerate(hist):
+            if item.get("id") == row.get("id") and idx > 0:
+                return str(hist[idx - 1]["value"])
+    return None
+
+
+def _format_answer_items(conn: sqlite3.Connection, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    formatted: list[dict[str, Any]] = []
+    for r in rows:
+        mem_id = r.get("id")
+        sources = get_memory_sources(conn, int(mem_id)) if mem_id is not None else []
+        formatted.append(
+            {
+                "entity": r.get("entity_name"),
+                "attribute": r.get("attribute"),
+                "attribute_label": _human_attribute(r.get("attribute")),
+                "value": r["value"],
+                "display_value": _human_value(r.get("attribute"), r["value"]),
+                "scope": r["scope"],
+                "status": r["status"],
+                "source": r["source"],
+                "source_label": _human_source(r["source"]),
+                "source_count": len(sources) if sources else 1,
+                "source_trust": r["source_trust"],
+                "confidence": r["confidence"],
+                "system_confidence": r.get("system_confidence"),
+                "asserted_by": r.get("asserted_by"),
+                "valid_from": r["valid_from"],
+                "valid_to": r["valid_to"],
+                "recorded_at": r.get("recorded_at"),
+                "previous_value": _find_previous_value(conn, r),
+                "extractor": r["extractor"],
+                "reason": r.get("reason", ""),
+            }
+        )
+    return formatted
+
+
+def _parse_question_with_gemini(
+    conn: sqlite3.Connection,
+    question: str,
+    default_scope: str,
+) -> Optional[dict[str, Any]]:
+    """Optionally parse natural-language question into query parameters using Gemini."""
+    import json
+    import os
+
+    from google import genai
+    from google.genai import types
+
+    from memorymesh.config import GEMINI_MODEL
+    from memorymesh.extractor import is_gemini_active
+
+    if not is_gemini_active():
+        return None
+
+    entities = [e["canonical_name"] for e in get_all_entities(conn)]
+    client = genai.Client(api_key=os.getenv("GEMINI_API_KEY", ""))
+    prompt = (
+        "Parse this memory question into JSON with keys: "
+        "intent (one of: current, as_of, history, impact), "
+        "entity (best match from known entities or null), "
+        "attribute (canonical snake_case or null), "
+        "scope (global, prod, staging), "
+        "date (string or null), include_plans (boolean).\n"
+        f"Known entities: {entities}\n"
+        f"Default scope: {default_scope}\n"
+        f"Question: {question}"
+    )
+    resp = client.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=prompt,
+        config=types.GenerateContentConfig(response_mime_type="application/json"),
+    )
+    parsed = json.loads((resp.text or "{}").strip())
+    return parsed if isinstance(parsed, dict) else None
+
+
+def answer(
+    conn: sqlite3.Connection,
+    question: str,
+    scope: str = "global",
+    include_plans: bool = False,
+    parsed_override: Optional[dict[str, Any]] = None,
+    use_llm: bool = False,
+) -> dict[str, Any]:
+    """Answer a natural-language memory question with full provenance and conflict handling."""
+    parsed = parsed_override
+    if parsed is None and use_llm:
+        try:
+            parsed = _parse_question_with_gemini(conn, question, scope)
+        except Exception:  # noqa: BLE001
+            parsed = None
+    if parsed is None:
+        parsed = _parse_question_rules(conn, question, scope)
+    intent = parsed.get("intent", "current")
+    entity = parsed.get("entity")
+    attribute = normalize_attribute(parsed.get("attribute")) if parsed.get("attribute") else None
+    q_scope = parsed.get("scope") or scope
+    date_val = parsed.get("date")
+    want_plans = bool(include_plans or parsed.get("include_plans"))
+
+    if not entity:
+        msg = "Not enough verified information is available in memory to identify the subject of your question."
+        return {
+            "intent": intent,
+            "status": "not_found",
+            "summary": msg,
+            "narrative": msg,
+            "answers": [],
+            "dependents": [],
+        }
+
+    if intent == "impact":
+        dependents = impact_of_change(conn, entity)
+        summary = (
+            f"Changing {entity} may impact: {', '.join(dependents)}"
+            if dependents
+            else f"No downstream components currently depend on {entity}."
+        )
+        narrative = (
+            f"Updating {entity} may affect {len(dependents)} downstream system"
+            f"{'s' if len(dependents) != 1 else ''}: {', '.join(dependents)}."
+            if dependents
+            else f"No downstream applications or services currently depend on {entity}."
+        )
+        return {
+            "intent": "impact",
+            "entity": entity,
+            "status": "ok",
+            "summary": summary,
+            "narrative": narrative,
+            "answers": [],
+            "dependents": dependents,
+        }
+
+    if intent == "history":
+        if attribute:
+            rows = get_history(conn, entity, attribute, include_rejected=False, include_plans=want_plans)
+        else:
+            from memorymesh.temporal import timeline
+
+            rows = [
+                r for r in timeline(conn, entity, include_rejected=False)
+                if want_plans or r["status"] != "plan"
+            ]
+        formatted = _format_answer_items(conn, rows)
+        if not formatted:
+            empty_msg = f"No historical records are stored for {entity} yet."
+            return {
+                "intent": "history",
+                "entity": entity,
+                "attribute": attribute,
+                "status": "not_found",
+                "summary": empty_msg,
+                "narrative": empty_msg,
+                "answers": [],
+                "dependents": [],
+            }
+        first = formatted[0]
+        latest = formatted[-1]
+        narrative = (
+            f"{entity} has {len(formatted)} recorded change"
+            f"{'s' if len(formatted) != 1 else ''}. "
+            f"Earliest recorded value was {first['display_value']} ({_human_date(first['valid_from'])}), "
+            f"and the latest state is {latest['display_value']} ({_human_date(latest['valid_from'])})."
+        )
+        return {
+            "intent": "history",
+            "entity": entity,
+            "attribute": attribute,
+            "status": "ok",
+            "summary": f"Found {len(formatted)} historical/current record(s) for {entity}.",
+            "narrative": narrative,
+            "answers": formatted,
+            "dependents": [],
+        }
+
+    if intent == "as_of" and date_val:
+        rows = get_as_of(conn, entity, attribute, date=date_val, scope=q_scope, include_plans=want_plans)
+    else:
+        rows = get_current(conn, entity, attribute, scope=q_scope, include_plans=want_plans)
+
+    formatted = _format_answer_items(conn, rows)
+    if not formatted:
+        empty_msg = (
+            f"Not enough verified information is available for {entity}"
+            + (f" as of {date_val}." if date_val else " in the selected environment.")
+        )
+        return {
+            "intent": intent,
+            "entity": entity,
+            "attribute": attribute,
+            "status": "not_found",
+            "summary": empty_msg,
+            "narrative": empty_msg,
+            "answers": [],
+            "dependents": [],
+        }
+
+    if any(item["status"] == "conflict" for item in formatted):
+        conflict_items = [item for item in formatted if item["status"] == "conflict"]
+        vals = " vs. ".join(item["display_value"] for item in conflict_items[:2])
+        narrative = (
+            f"Conflicting records exist for {entity} ({_human_attribute(conflict_items[0]['attribute'])}): "
+            f"{vals}. Both claims came from similarly trusted sources and need human review in the Conflicts view."
+        )
+        return {
+            "intent": intent,
+            "entity": entity,
+            "attribute": attribute,
+            "status": "conflict",
+            "summary": "conflict: needs review",
+            "narrative": narrative,
+            "answers": conflict_items,
+            "dependents": [],
+        }
+
+    top = formatted[0]
+    display_val = top["display_value"]
+    src_label = top["source_label"]
+    recorded_str = _human_date(top.get("recorded_at") or top["valid_from"])
+    valid_from_str = _human_date(top["valid_from"])
+    prev_val = top.get("previous_value")
+
+    if intent == "as_of" and date_val:
+        valid_until_str = _human_date(top["valid_to"]) if top.get("valid_to") else "present"
+        narrative = (
+            f"As of {date_val}, {entity} used {display_val}.\n\n"
+            f"This record was valid from {valid_from_str} until {valid_until_str}, "
+            f"sourced from {src_label} with {int(round(top['confidence'] * 100))}% confidence."
+        )
+    else:
+        if top["attribute"] in ("python_version", "node_version", "postgres_version"):
+            headline = f"{entity} currently uses {display_val}."
+        elif top["attribute"] == "location":
+            headline = f"{entity} is currently located in {display_val}."
+        else:
+            headline = f"{entity}'s current {top['attribute_label'].lower()} is {display_val}."
+
+        parts = [
+            headline,
+            f"This information was recorded on {recorded_str} from {src_label} following a memory state valid from {valid_from_str}.",
+        ]
+        if prev_val:
+            prev_display = _human_value(top["attribute"], prev_val)
+            parts.append(f"Previous version: {prev_display}.")
+        narrative = "\n\n".join(parts)
+
+    return {
+        "intent": intent,
+        "entity": entity,
+        "attribute": top["attribute"],
+        "status": "ok",
+        "summary": f"{entity} {top['attribute']} = {top['value']} (source: {top['source']}, trust={top['source_trust']:.2f})",
+        "narrative": narrative,
+        "previous_value": _human_value(top["attribute"], prev_val) if prev_val else None,
+        "answers": formatted,
+        "dependents": [],
+    }

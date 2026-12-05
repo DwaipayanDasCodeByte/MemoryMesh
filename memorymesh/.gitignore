@@ -1,0 +1,41 @@
+# Secrets & runtime configuration
+.env
+.env.*
+!.env.example
+secrets.json
+*.pem
+*.key
+.streamlit/secrets.toml
+mcp_runtime.json
+
+# Python
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# Databases & runtime files
+*.db
+*.sqlite
+*.sqlite3
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Logs & temporary files
+*.log
+logs/
+.cache/
+tmp/
+bench_results/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
