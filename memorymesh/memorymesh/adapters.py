@@ -3,14 +3,29 @@
 import csv
 import io
 import json
+import logging
+import os
 import re
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
+import memorymesh.extractor as _extractor_mod
 from memorymesh._compat import parse_date
 from memorymesh.config import ATTRIBUTE_REGISTRY, normalize_attribute
-from memorymesh.extractor import extract_facts, extract_rules, infer_entity_type
-from memorymesh.models import EntityType, Fact
+from memorymesh.extractor import (
+    extract_facts,
+    extract_migration_old_value,
+    extract_rules,
+    extract_with_gemini,
+    infer_entity_type,
+    is_gemini_active,
+)
+from memorymesh.models import EntityType, ExtractorKind, Fact
+
+logger = logging.getLogger(__name__)
+_ORIG_EXTRACT_WITH_GEMINI = extract_with_gemini
+_ORIG_IS_GEMINI_ACTIVE = is_gemini_active
 
 MAX_INPUT_BYTES: int = 256 * 1024  # 256 KB safety limit for single ingestion payload
 
@@ -33,15 +48,16 @@ _ENTITY_TYPE_KEYS = ("entity_type", "type", "kind")
 _TECH_KEYS = ("language", "runtime", "tech", "technology", "engine", "framework", "tool")
 _IGNORED_META_KEYS = set(_ENTITY_KEYS) | set(_SCOPE_KEYS) | set(_TIMESTAMP_KEYS) | set(_ENTITY_TYPE_KEYS) | {"source"}
 
-_LOG_LEVEL_RE = r"(?:\[(?P<level_br>INFO|WARN|WARNING|ERROR|ERR|CRITICAL|FATAL|DEBUG|NOTICE|ALERT|SUCCESS|OK|FAIL|FAILED)\]|(?P<level>INFO|WARN|WARNING|ERROR|ERR|CRITICAL|FATAL|DEBUG|NOTICE|ALERT|SUCCESS|OK|FAIL|FAILED))"
-
-_LOG_HEADER_PATTERN = re.compile(
-    r"^(?:\[(?P<ts_br>[^\]]+)\]|(?P<ts>\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?))"
-    r"\s+"
-    r"(?:" + _LOG_LEVEL_RE + r"\s+)?"
-    r"(?P<body>.+)$",
-    re.IGNORECASE,
-)
+_LOG_LEVEL_MAP: dict[str, str] = {
+    "DEBUG": "DEBUG",
+    "INFO": "INFO",
+    "WARN": "WARN",
+    "WARNING": "WARN",
+    "ERROR": "ERROR",
+    "ERR": "ERROR",
+    "CRITICAL": "CRITICAL",
+    "FATAL": "CRITICAL",
+}
 
 _LOG_FAIL_WORDS = re.compile(
     r"\b(fail(?:ed|ure|ing)?|abort(?:ed|ing)?|roll(?:ed)?\s*back|rollback|error(?:ed)?|"
@@ -49,25 +65,48 @@ _LOG_FAIL_WORDS = re.compile(
     re.IGNORECASE,
 )
 
-_LOG_TECH_FROM_TO_PATTERN = re.compile(
-    r"^(?P<entity>[A-Za-z0-9][A-Za-z0-9 _.-]*?)\s+"
-    r"(?:was\s+|were\s+)?(?:upgraded|migrated|moved|updated|switched|downgraded)\s+"
-    r"(?P<tech>Python|Postgres|PostgreSQL|Node|Node\.js|Java|Go|Ruby|Redis|C\+\+|TLS)\s+"
-    r"from\s+v?[\d.]+\s+to\s+(?:(?P<tech2>Python|Postgres|PostgreSQL|Node|Node\.js|Java|Go|Ruby|Redis|C\+\+|TLS)\s+)?(?P<version>v?\d+(?:\.\d+)*)"
-    r"(?:\s+(?:in|on|for)\s+(?P<scope>prod|production|staging|dev))?[.!;]*$",
-    re.IGNORECASE,
-)
-
-_LOG_DEPLOY_TECH_PATTERN = re.compile(
-    r"^(?P<entity>[A-Za-z0-9][A-Za-z0-9 _.-]*?)\s+"
-    r"(?:deployed|installed|configured|set|running|uses|using|migrated\s+to|upgraded\s+to|updated\s+to|switched\s+to)\s+"
-    r"(?P<tech>Python|Postgres|PostgreSQL|Node|Node\.js|Java|Go|Ruby|Redis|C\+\+|TLS)\s+"
-    r"(?:version\s+)?(?P<version>v?\d+(?:\.\d+)*)"
-    r"(?:\s+(?:in|on|for)\s+(?P<scope>prod|production|staging|dev))?[.!;]*$",
-    re.IGNORECASE,
-)
-
+_LOG_KV_KEY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]*$")
 _LOG_ACTION_WORDS = {"deploy", "deployed", "update", "updated", "migrate", "migrated", "config", "configured", "set", "rollback", "sync"}
+_SQL_NOISE_RE = re.compile(r"\b(?:select\s+\*?\s*from|drop\s+table|delete\s+from|insert\s+into|union\s+select)\b", re.IGNORECASE)
+
+
+def _log_include_debug() -> bool:
+    return os.getenv("LOG_INCLUDE_DEBUG", "false").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _log_warn_confidence_delta() -> float:
+    raw = os.getenv("LOG_WARN_CONFIDENCE_DELTA", "0.10").strip()
+    try:
+        val = float(raw)
+    except ValueError:
+        return 0.10
+    return max(0.0, min(0.5, val))
+
+
+def _log_max_line_length() -> int:
+    raw = os.getenv("LOG_MAX_LINE_LENGTH", "4096").strip()
+    try:
+        val = int(raw)
+    except ValueError:
+        return 4096
+    return val if val > 0 else 4096
+
+
+@dataclass
+class LogLineOutcome:
+    """Structured parse outcome for a single deployment/application log line."""
+
+    line_number: int
+    raw_line: str
+    status: Literal["fact", "no_fact", "skipped", "error"]
+    timestamp: Optional[str] = None
+    level: str = "INFO"
+    message: str = ""
+    facts: list[Fact] = field(default_factory=list)
+    old_value: Optional[str] = None
+    extractor: ExtractorKind = "rules"
+    note: Optional[str] = None
+    error_message: Optional[str] = None
 
 
 def _now_iso() -> str:
@@ -599,225 +638,436 @@ def from_csv(
     return facts
 
 
-def _parse_single_log_line(
-    stripped: str,
+def _validate_and_normalize_time(time_raw: str) -> Optional[str]:
+    """Validate HH:MM[:SS][.frac][tz] and return normalized HH:MM:SS[frac][tz], or None if invalid."""
+    m = re.match(
+        r"^(?P<core>\d{2}:\d{2}(?::\d{2})?)(?P<frac>[.,]\d+)?(?P<tz>Z|[+-]\d{2}:?\d{2})?$",
+        time_raw.strip(),
+        re.IGNORECASE,
+    )
+    if not m:
+        return None
+    core = m.group("core")
+    fmt = "%H:%M:%S" if len(core) == 8 else "%H:%M"
+    try:
+        datetime.strptime(core, fmt)
+    except ValueError:
+        return None
+    if len(core) == 5:
+        core = f"{core}:00"
+    frac = (m.group("frac") or "").replace(",", ".")
+    tz = m.group("tz") or ""
+    if tz and tz.upper() != "Z":
+        digits = tz[1:].replace(":", "")
+        if len(digits) != 4 or int(digits[:2]) > 23 or int(digits[2:]) > 59:
+            return None
+    elif tz:
+        tz = "Z"
+    return f"{core}{frac}{tz}"
+
+
+def _parse_log_header(
+    raw_line: str,
+    line_num: int,
+) -> tuple[Optional[str], str, str, Optional[str]]:
+    """Parse timestamp, level, and message body; return (norm_ts, level, message, error_msg)."""
+    stripped = raw_line.strip()
+    date_part: Optional[str] = None
+    time_raw: Optional[str] = None
+    rest = ""
+
+    bracket_m = re.match(r"^\[(?P<inside>[^\]]+)\](?:\s+(?P<rest>.*))?$", stripped)
+    if bracket_m:
+        inside = bracket_m.group("inside").strip()
+        rest = (bracket_m.group("rest") or "").strip()
+        ts_m = re.match(
+            r"^(?P<d>\d{4}-\d{2}-\d{2})(?:[T ](?P<t>\S+))?$",
+            inside,
+        )
+        if not ts_m:
+            return None, "INFO", "", f"Line {line_num}: Missing timestamp"
+        date_part = ts_m.group("d")
+        time_raw = ts_m.group("t")
+    else:
+        date_m = re.match(
+            r"^(?P<d>\d{4}-\d{2}-\d{2})(?:(?P<sep>[T ])(?P<after>.*))?$",
+            stripped,
+        )
+        if not date_m:
+            return None, "INFO", "", f"Line {line_num}: Missing timestamp"
+        date_part = date_m.group("d")
+        sep = date_m.group("sep")
+        after = (date_m.group("after") or "").strip()
+        if sep == "T":
+            parts = after.split(None, 1)
+            time_raw = parts[0] if parts else ""
+            rest = parts[1].strip() if len(parts) > 1 else ""
+        elif sep == " " and after:
+            first_tok, *tail = after.split(None, 1)
+            if re.match(r"^\d{1,2}:\d{2}", first_tok):
+                time_raw = first_tok
+                rest = tail[0].strip() if tail else ""
+            else:
+                rest = after
+        else:
+            rest = after
+
+    try:
+        datetime.strptime(date_part, "%Y-%m-%d")
+    except ValueError:
+        return None, "INFO", "", f"Line {line_num}: Invalid date — {date_part}"
+
+    if time_raw is not None:
+        norm_time = _validate_and_normalize_time(time_raw)
+        if norm_time is None:
+            return None, "INFO", "", f"Line {line_num}: Invalid time — {time_raw}"
+        norm_ts = f"{date_part}T{norm_time}"
+    else:
+        norm_ts = date_part
+
+    level = "INFO"
+    message = rest.strip()
+    if message:
+        lvl_m = re.match(
+            r"^(?:\[(?P<lvl_br>[A-Za-z]+)\]|(?P<lvl>[A-Za-z]+))(?=\s|$)(?:\s+(?P<body>.*))?$",
+            message,
+        )
+        if lvl_m:
+            raw_lvl = (lvl_m.group("lvl_br") or lvl_m.group("lvl") or "").upper()
+            if raw_lvl in _LOG_LEVEL_MAP:
+                level = _LOG_LEVEL_MAP[raw_lvl]
+                message = (lvl_m.group("body") or "").strip()
+
+    if not message:
+        return norm_ts, level, "", f"Line {line_num}: Empty message"
+
+    return norm_ts, level, message, None
+
+
+def _apply_warn_confidence(facts: list[Fact], level: str) -> None:
+    if level != "WARN":
+        return
+    delta = _log_warn_confidence_delta()
+    if delta <= 0.0:
+        return
+    for fact in facts:
+        fact.confidence = max(0.0, round(float(fact.confidence) - delta, 4))
+
+
+def _try_parse_kv_log_message(
+    message: str,
     *,
+    raw_line: str,
+    norm_ts: str,
     source: str,
-    fallback_timestamp: Optional[str],
 ) -> list[Fact]:
-    match = _LOG_HEADER_PATTERN.match(stripped)
-    if not match:
-        raise ValueError(
-            f"Unrecognized log line format: '{stripped}'. Expected '<YYYY-MM-DD[ HH:MM:SS]> [LEVEL] <entity/event details>'."
+    """Parse structured KV tokens (e.g. 'deploy billing-server python=3.12 scope=prod')."""
+    if _SQL_NOISE_RE.search(message):
+        return []
+    tokens = message.split()
+    if not any("=" in tok for tok in tokens):
+        return []
+
+    non_kv: list[str] = []
+    pairs: dict[str, str] = {}
+    for tok in tokens:
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            clean_k = k.strip().lower()
+            clean_v = v.strip().strip('",;')
+            if not clean_k or not clean_v or not _LOG_KV_KEY_RE.match(clean_k):
+                return []
+            pairs[clean_k] = clean_v
+        else:
+            non_kv.append(tok.strip(",;"))
+
+    entity_from_kv = None
+    for ek in _ENTITY_KEYS:
+        if ek in pairs:
+            entity_from_kv = pairs.pop(ek)
+            break
+
+    cleaned_non_kv = [t for t in non_kv if t.lower() not in _LOG_ACTION_WORDS]
+    # Guard against prose/SQL sentences containing '=' (KV log lines identify <=1 subject token)
+    if entity_from_kv is None and len(cleaned_non_kv) != 1:
+        return []
+    if entity_from_kv is not None and len(cleaned_non_kv) > 1:
+        return []
+
+    entity_candidate = entity_from_kv or (cleaned_non_kv[0] if cleaned_non_kv else None)
+    if not entity_candidate or entity_candidate.lower() == "unknown" or not pairs:
+        return []
+
+    scope_val = "global"
+    for sk in _SCOPE_KEYS:
+        if sk in pairs:
+            scope_val = _normalize_scope(pairs.pop(sk))
+            break
+
+    kv_facts: list[Fact] = []
+    for k, v in pairs.items():
+        attr = normalize_attribute(k)
+        if not attr:
+            continue
+        kv_facts.append(
+            Fact(
+                entity=entity_candidate,
+                entity_type=infer_entity_type(entity_candidate),
+                attribute=attr,
+                value=v,
+                scope=scope_val,
+                timestamp=norm_ts,
+                hedged=False,
+                confidence=0.95,
+                source=source,
+                raw_text=raw_line,
+                extractor="rules",
+            )
+        )
+    return kv_facts
+
+
+def _is_gemini_enabled() -> bool:
+    if is_gemini_active is not _ORIG_IS_GEMINI_ACTIVE:
+        return bool(is_gemini_active())
+    return bool(_extractor_mod.is_gemini_active())
+
+
+def _call_gemini_message_only(
+    message: str,
+    *,
+    norm_ts: str,
+    source: str,
+) -> list[Fact]:
+    if extract_with_gemini is not _ORIG_EXTRACT_WITH_GEMINI:
+        return extract_with_gemini(text=message, ingest_timestamp=norm_ts, source=source)
+    return _extractor_mod.extract_with_gemini(text=message, ingest_timestamp=norm_ts, source=source)
+
+
+def _parse_single_log_outcome(
+    raw_line: str,
+    *,
+    line_num: int,
+    source: str,
+    use_llm: bool,
+) -> LogLineOutcome:
+    max_len = _log_max_line_length()
+    if len(raw_line) > max_len:
+        return LogLineOutcome(
+            line_number=line_num,
+            raw_line=raw_line,
+            status="error",
+            extractor="rules",
+            error_message=f"Line {line_num}: Line exceeds maximum length of {max_len} characters",
         )
 
-    raw_ts = (match.group("ts_br") or match.group("ts") or "").strip()
-    norm_ts_input = raw_ts.replace(",", ".")
-    try:
-        parse_date(norm_ts_input)
-    except (ValueError, TypeError) as exc:
-        raise ValueError(f"Invalid timestamp '{raw_ts}' in log line: {exc}") from exc
+    norm_ts, level, message, err_msg = _parse_log_header(raw_line, line_num)
+    if err_msg is not None or norm_ts is None:
+        return LogLineOutcome(
+            line_number=line_num,
+            raw_line=raw_line,
+            status="error",
+            timestamp=norm_ts,
+            level=level,
+            message=message,
+            extractor="rules",
+            error_message=err_msg or f"Line {line_num}: Invalid log header",
+        )
 
-    if re.match(r"^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}", raw_ts):
-        raw_ts = re.sub(r"^(\d{4}-\d{2}-\d{2})\s+", r"\1T", raw_ts)
-    ts = raw_ts if raw_ts else (fallback_timestamp or _now_iso())
-    level = (match.group("level_br") or match.group("level") or "").strip().upper()
-    body = match.group("body").strip()
+    if level == "DEBUG" and not _log_include_debug():
+        return LogLineOutcome(
+            line_number=line_num,
+            raw_line=raw_line,
+            status="skipped",
+            timestamp=norm_ts,
+            level=level,
+            message=message,
+            extractor="rules",
+            note=f"Line {line_num}: Skipped DEBUG log line (LOG_INCLUDE_DEBUG=false)",
+        )
 
-    # Check failed / aborted deployment indicators BEFORE extracting config changes
-    is_error_level = level in ("ERROR", "ERR", "CRITICAL", "FATAL", "FAIL", "FAILED")
-    has_failure_phrase = bool(_LOG_FAIL_WORDS.search(body))
-    if is_error_level or has_failure_phrase:
-        return [
-            Fact(
-                entity=None,
-                attribute=None,
-                value=None,
-                scope="global",
-                timestamp=ts,
-                hedged=False,
-                confidence=0.0,
-                source=source,
-                raw_text=stripped,
-                compatibility_note=(
-                    f"Failed or aborted deployment log event ({level or 'FAILED'}) ignored; "
-                    "configuration change was not applied."
-                ),
-                extractor="structured",
-            )
-        ]
+    if level in ("ERROR", "CRITICAL") or _LOG_FAIL_WORDS.search(message):
+        return LogLineOutcome(
+            line_number=line_num,
+            raw_line=raw_line,
+            status="no_fact",
+            timestamp=norm_ts,
+            level=level,
+            message=message,
+            extractor="rules",
+            note="No fact: failure event",
+        )
 
-    tokens = body.split()
-    has_kv = any("=" in tok for tok in tokens)
+    # Step 1: Legacy key=value format (e.g., "2026-06-10 deploy billing-server python=3.12")
+    kv_facts = _try_parse_kv_log_message(
+        message,
+        raw_line=raw_line,
+        norm_ts=norm_ts,
+        source=source,
+    )
+    if kv_facts:
+        _apply_warn_confidence(kv_facts, level)
+        return LogLineOutcome(
+            line_number=line_num,
+            raw_line=raw_line,
+            status="fact",
+            timestamp=norm_ts,
+            level=level,
+            message=message,
+            facts=kv_facts,
+            extractor="rules",
+        )
 
-    # Pattern 1: Structured key=value log lines, e.g.:
-    #   '2026-06-10 deploy server-a python=3.12 scope=prod'
-    #   '2026-12-04 10:30:00 INFO Server-A python=3.12 env=production'
-    if has_kv:
-        non_kv: list[str] = []
-        pairs: dict[str, str] = {}
-        for tok in tokens:
-            if "=" in tok:
-                k, v = tok.split("=", 1)
-                clean_k = k.strip().lower()
-                clean_v = v.strip().strip('",;')
-                if clean_k and clean_v:
-                    pairs[clean_k] = clean_v
-            else:
-                non_kv.append(tok.strip(",;"))
+    # Step 2: Deterministic rule-based extractor on message ONLY (never timestamp/level)
+    tokens = message.split()
+    rule_msg = message
+    if (
+        len(tokens) >= 2
+        and tokens[0] == "deploy"
+        and tokens[1].lower() not in ("service", "server", "app", "api", "worker", "pipeline", "job")
+    ):
+        rule_msg = " ".join(tokens[1:])
 
-        entity_from_kv = None
-        for ek in _ENTITY_KEYS:
-            if ek in pairs:
-                entity_from_kv = pairs.pop(ek)
-                break
-
-        entity_candidate = entity_from_kv
-        if not entity_candidate:
-            cleaned_tokens = [t for t in non_kv if t.lower() not in _LOG_ACTION_WORDS]
-            if cleaned_tokens:
-                entity_candidate = cleaned_tokens[0]
-
-        if not entity_candidate or not pairs:
-            return [
-                Fact(
-                    entity=None,
-                    attribute=None,
-                    value=None,
-                    timestamp=ts,
-                    source=source,
-                    raw_text=stripped,
-                    extractor="structured",
-                )
-            ]
-
-        scope_val = "global"
-        for sk in _SCOPE_KEYS:
-            if sk in pairs:
-                scope_val = _normalize_scope(pairs.pop(sk))
-                break
-
-        kv_facts: list[Fact] = []
-        for k, v in pairs.items():
-            attr = normalize_attribute(k)
-            if not attr:
-                continue
-            kv_facts.append(
-                Fact(
-                    entity=entity_candidate,
-                    entity_type=infer_entity_type(entity_candidate),
-                    attribute=attr,
-                    value=v,
-                    scope=scope_val,
-                    timestamp=ts,
-                    hedged=False,
-                    confidence=0.95,
-                    source=source,
-                    raw_text=stripped,
-                    extractor="structured",
-                )
-            )
-        if kv_facts:
-            return kv_facts
-
-    # Strip optional leading verb like "deploy" if present
-    cleaned_body = body
-    if tokens and tokens[0].lower() in _LOG_ACTION_WORDS and len(tokens) > 1:
-        cleaned_body = " ".join(tokens[1:])
-
-    # Pattern 2: "<Entity> migrated Python from 3.10 to 3.12 [in production]"
-    m_from_to = _LOG_TECH_FROM_TO_PATTERN.match(cleaned_body)
-    if m_from_to:
-        entity = m_from_to.group("entity").strip()
-        tech = (m_from_to.group("tech2") or m_from_to.group("tech")).strip()
-        attr = normalize_attribute(tech) or "version"
-        ver = m_from_to.group("version").lstrip("v")
-        scope_val = _normalize_scope(m_from_to.group("scope"))
-        return [
-            Fact(
-                entity=entity,
-                entity_type=infer_entity_type(entity),
-                attribute=attr,
-                value=ver,
-                scope=scope_val,
-                timestamp=ts,
-                hedged=False,
-                confidence=0.95,
-                source=source,
-                raw_text=stripped,
-                extractor="structured",
-            )
-        ]
-
-    # Pattern 3: "<Entity> deployed/upgraded to Python 3.12 [in prod]"
-    m_dep = _LOG_DEPLOY_TECH_PATTERN.match(cleaned_body)
-    if m_dep:
-        entity = m_dep.group("entity").strip()
-        attr = normalize_attribute(m_dep.group("tech")) or "version"
-        ver = m_dep.group("version").lstrip("v")
-        scope_val = _normalize_scope(m_dep.group("scope"))
-        return [
-            Fact(
-                entity=entity,
-                entity_type=infer_entity_type(entity),
-                attribute=attr,
-                value=ver,
-                scope=scope_val,
-                timestamp=ts,
-                hedged=False,
-                confidence=0.95,
-                source=source,
-                raw_text=stripped,
-                extractor="structured",
-            )
-        ]
-
-    # Pattern 4: Fallback to deterministic rule-based message parser for event descriptions
-    rule_facts = extract_rules(cleaned_body, ingest_timestamp=ts, source=source)
-    valid_rule_facts = [rf for rf in rule_facts if rf.entity and rf.attribute and rf.value]
+    rule_facts = extract_rules(rule_msg, ingest_timestamp=norm_ts, source=source)
+    valid_rule_facts = [
+        rf for rf in rule_facts if rf.entity and rf.attribute and rf.value and rf.entity.strip().lower() != "unknown"
+    ]
     if valid_rule_facts:
         for rf in valid_rule_facts:
-            rf.extractor = "structured"
-            rf.timestamp = ts
-            rf.raw_text = stripped
+            rf.extractor = "rules"
+            rf.is_manual_override = False
+            rf.timestamp = norm_ts
+            rf.raw_text = raw_line
             rf.source = source
             rf.scope = _normalize_scope(rf.scope)
             if not rf.hedged:
                 rf.confidence = 0.95
-        return valid_rule_facts
-
-    return [
-        Fact(
-            entity=None,
-            attribute=None,
-            value=None,
-            timestamp=ts,
-            source=source,
-            raw_text=stripped,
-            extractor="structured",
+        _apply_warn_confidence(valid_rule_facts, level)
+        old_val = extract_migration_old_value(rule_msg)
+        return LogLineOutcome(
+            line_number=line_num,
+            raw_line=raw_line,
+            status="fact",
+            timestamp=norm_ts,
+            level=level,
+            message=message,
+            facts=valid_rule_facts,
+            old_value=old_val,
+            extractor="rules",
         )
-    ]
+
+    # Step 3: Optional Gemini fallback ONLY when rules/KV found nothing (message ONLY)
+    if use_llm and _is_gemini_enabled():
+        try:
+            llm_facts = _call_gemini_message_only(message, norm_ts=norm_ts, source=source)
+            valid_llm_facts: list[Fact] = []
+            for lf in llm_facts:
+                if (lf.source or "").strip().lower() == "manual_override":
+                    raise ValueError("LLM response attempted to impersonate manual_override.")
+                if lf.entity and lf.attribute and lf.value and lf.entity.strip().lower() != "unknown":
+                    lf.extractor = "llm"
+                    lf.is_manual_override = False
+                    lf.source = source
+                    lf.timestamp = norm_ts
+                    lf.raw_text = raw_line
+                    lf.scope = _normalize_scope(lf.scope)
+                    valid_llm_facts.append(lf)
+            if valid_llm_facts:
+                _apply_warn_confidence(valid_llm_facts, level)
+                return LogLineOutcome(
+                    line_number=line_num,
+                    raw_line=raw_line,
+                    status="fact",
+                    timestamp=norm_ts,
+                    level=level,
+                    message=message,
+                    facts=valid_llm_facts,
+                    old_value=extract_migration_old_value(message),
+                    extractor="llm",
+                )
+        except ValueError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.info("Log Gemini fallback failed, returning no_fact: %s", exc)
+
+    return LogLineOutcome(
+        line_number=line_num,
+        raw_line=raw_line,
+        status="no_fact",
+        timestamp=norm_ts,
+        level=level,
+        message=message,
+        extractor="rules",
+        note="No fact in log message",
+    )
+
+
+def parse_log_lines(
+    line: str,
+    source: str = "deploy_log",
+    fallback_timestamp: Optional[str] = None,
+    use_llm: bool = False,
+) -> list[LogLineOutcome]:
+    """Parse one or more deployment/application log lines into per-line LogLineOutcomes."""
+    del fallback_timestamp  # Log line timestamp is strictly authoritative per line
+    _assert_not_manual_source(source)
+    if not isinstance(line, str) or not line.strip():
+        raise ValueError("Deployment log input is empty.")
+    _check_payload_size(line, "Deployment log input")
+
+    outcomes: list[LogLineOutcome] = []
+    line_num = 0
+    for raw in line.splitlines():
+        cleaned = raw.strip()
+        if not cleaned:
+            continue
+        line_num += 1
+        outcomes.append(
+            _parse_single_log_outcome(
+                cleaned,
+                line_num=line_num,
+                source=source,
+                use_llm=use_llm,
+            )
+        )
+    return outcomes
 
 
 def from_log_line(
     line: str,
     source: str = "deploy_log",
     fallback_timestamp: Optional[str] = None,
+    use_llm: bool = False,
 ) -> list[Fact]:
-    """Parse deployment log lines (timestamp + optional level + KV or migration/deploy events) into Facts."""
-    _assert_not_manual_source(source)
-    if not isinstance(line, str) or not line.strip():
-        raise ValueError("Deployment log input is empty.")
-    _check_payload_size(line, "Deployment log input")
+    """Parse deployment log lines into Facts; raises ValueError if any line fails validation."""
+    outcomes = parse_log_lines(
+        line,
+        source=source,
+        fallback_timestamp=fallback_timestamp,
+        use_llm=use_llm,
+    )
+    errors = [o.error_message for o in outcomes if o.status == "error" and o.error_message]
+    if errors:
+        raise ValueError("; ".join(errors))
 
-    non_empty_lines = [ln.strip() for ln in line.splitlines() if ln.strip()]
     all_facts: list[Fact] = []
-    for ln in non_empty_lines:
-        all_facts.extend(
-            _parse_single_log_line(
-                ln,
-                source=source,
-                fallback_timestamp=fallback_timestamp,
+    for o in outcomes:
+        if o.status == "fact" and o.facts:
+            all_facts.extend(o.facts)
+        else:
+            all_facts.append(
+                Fact(
+                    entity=None,
+                    attribute=None,
+                    value=None,
+                    scope="global",
+                    timestamp=o.timestamp,
+                    hedged=False,
+                    confidence=0.0,
+                    source=source,
+                    raw_text=o.raw_line,
+                    compatibility_note=o.note,
+                    extractor=o.extractor,
+                )
             )
-        )
     return all_facts

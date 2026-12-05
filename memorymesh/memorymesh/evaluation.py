@@ -549,9 +549,13 @@ def evaluate_input_formats(use_llm: bool = False) -> dict[str, Any]:
                 total_ms += elapsed_ms
 
                 schema_valid = bool(decisions) and all(_validate_decision_schema(d) for d in decisions)
-                if fmt != "text" and decisions:
+                if fmt in ("json", "csv") and decisions:
                     schema_valid = schema_valid and all(
                         d.extractor == "structured" for d in decisions
+                    )
+                elif fmt == "log" and decisions:
+                    schema_valid = schema_valid and all(
+                        d.extractor in ("rules", "llm") for d in decisions
                     )
 
                 if case["expected_error"]:

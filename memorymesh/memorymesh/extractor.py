@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from memorymesh._compat import BaseModel, Field, parse_date as _parse_date
-from memorymesh.config import GEMINI_MODEL, normalize_attribute
+from memorymesh.config import ATTRIBUTE_REGISTRY, GEMINI_MODEL, normalize_attribute
 from memorymesh.models import EntityType, ExtractorKind, Fact
 
 try:
@@ -42,9 +42,30 @@ _DEPENDENCY_PATTERN = re.compile(
 _UPGRADE_FROM_TO_PATTERN = re.compile(
     r"^(?:the\s+)?(?P<entity>[A-Za-z0-9][A-Za-z0-9 _.-]*?)\s+"
     r"(?:was\s+|were\s+)?(?:upgraded|migrated|moved|updated|switched)\s+from\s+"
-    r"(?:(?P<old_tech>Python|Postgres|PostgreSQL|Node|Node\.js|Java|Go|Ruby|Redis)\s+)?v?[\d.]+\s+to\s+"
+    r"(?:(?P<old_tech>Python|Postgres|PostgreSQL|Node|Node\.js|Java|Go|Ruby|Redis)\s+)?(?P<old_val>v?[\d.]+)\s+to\s+"
     r"(?:(?P<new_tech>Python|Postgres|PostgreSQL|Node|Node\.js|Java|Go|Ruby|Redis)\s+)?"
     r"(?P<version>v?\d+(?:\.\d+)*)\b",
+    re.IGNORECASE,
+)
+
+_LOG_ATTR_MIGRATION_FROM_TO_PATTERN = re.compile(
+    r"^(?:the\s+)?(?P<entity>[A-Za-z0-9][A-Za-z0-9 _.-]*?)\s+"
+    r"(?:(?:was|were)\s+)?(?:upgraded|migrated|moved|updated|switched|downgraded|changed)\s+"
+    r"(?!(?:from|to)\b)(?P<attr>[A-Za-z][A-Za-z0-9_.+-]*)\s+from\s+"
+    r"(?P<old_val>.+?)\s+to\s+(?P<new_val>.+?)"
+    r"(?:\s+(?:in|on|for)\s+(?P<scope>prod|production|staging|dev))?[.!;]*$",
+    re.IGNORECASE,
+)
+
+_LOG_STATE_OR_UPGRADE_PATTERN = re.compile(
+    r"^(?:the\s+)?(?P<entity>[A-Za-z0-9][A-Za-z0-9 _.-]*?)\s+"
+    r"(?:(?:now\s+)?(?:uses|use|runs|deployed|installed|configured)|"
+    r"(?:is|are)\s+(?:now\s+)?(?:running|using|on)|"
+    r"(?:(?:was|were)\s+)?(?:migrated|upgraded|updated|moved|switched|downgraded)\s+to)\s+"
+    r"(?!(?:a|an|the|to|from|in|on|for|size|version)\b)"
+    r"(?P<tech>[A-Za-z][A-Za-z0-9_.+-]*)\s+"
+    r"(?:version\s+)?(?P<version>v?\d+(?:\.\d+)*)"
+    r"(?:\s+(?:in|on|for)\s+(?P<scope>prod|production|staging|dev))?[.!;]*$",
     re.IGNORECASE,
 )
 
@@ -247,6 +268,48 @@ def _strip_temporal_tail(value: str) -> str:
     ).strip()
 
 
+def _normalize_log_attribute(raw_attr: str, value: str = "") -> Optional[str]:
+    """Normalize a technology/attribute token, appending _version for versioned frameworks."""
+    cleaned = raw_attr.strip()
+    if not cleaned:
+        return None
+    direct = normalize_attribute(cleaned)
+    if not direct:
+        return None
+    if direct in ATTRIBUTE_REGISTRY:
+        return direct
+    val_clean = value.strip().lstrip("vV")
+    if not direct.endswith("_version") and re.match(r"^\d+(?:\.\d+)*$", val_clean):
+        return normalize_attribute(f"{cleaned}_version") or direct
+    return direct
+
+
+def _clean_migration_token(attr_raw: str, val_raw: str) -> str:
+    val = val_raw.strip().rstrip(".!;")
+    attr_prefix = attr_raw.strip()
+    if attr_prefix and val.lower().startswith(attr_prefix.lower() + " "):
+        val = val[len(attr_prefix) + 1 :].strip()
+    if re.match(r"^v\d+(?:\.\d+)*$", val, re.IGNORECASE):
+        val = val[1:]
+    return val
+
+
+def extract_migration_old_value(text: str) -> Optional[str]:
+    """Extract the stated previous value from a migration 'from X to Y' statement, if any."""
+    stripped = text.strip()
+    if not stripped:
+        return None
+    m1 = _UPGRADE_FROM_TO_PATTERN.match(stripped)
+    if m1:
+        old_val = (m1.group("old_val") or "").strip()
+        return old_val[1:] if re.match(r"^v\d+(?:\.\d+)*$", old_val, re.IGNORECASE) else (old_val or None)
+    m2 = _LOG_ATTR_MIGRATION_FROM_TO_PATTERN.match(stripped)
+    if m2:
+        cleaned = _clean_migration_token(m2.group("attr"), m2.group("old_val"))
+        return cleaned or None
+    return None
+
+
 def extract_rules(
     text: str,
     ingest_timestamp: Optional[str] = None,
@@ -352,8 +415,8 @@ def extract_rules(
         raw_entity = _strip_leading_fillers(from_to_match.group("entity"))
         entity, scope = _extract_scope(stripped, raw_entity)
         tech = from_to_match.group("new_tech") or from_to_match.group("old_tech") or "python"
-        attr = normalize_attribute(tech) or "version"
-        val = from_to_match.group("version").lstrip("v")
+        attr = _normalize_log_attribute(tech, from_to_match.group("version")) or "version"
+        val = from_to_match.group("version").lstrip("vV")
         return [
             Fact(
                 entity=entity,
@@ -369,6 +432,59 @@ def extract_rules(
                 extractor="rules",
             )
         ]
+
+    attr_from_to_match = _LOG_ATTR_MIGRATION_FROM_TO_PATTERN.match(stripped)
+    if attr_from_to_match:
+        raw_entity = _strip_leading_fillers(attr_from_to_match.group("entity"))
+        entity, scope = _extract_scope(stripped, raw_entity)
+        explicit_scope = attr_from_to_match.group("scope")
+        if explicit_scope:
+            scope = "prod" if explicit_scope.lower() == "production" else explicit_scope.lower()
+        raw_attr = attr_from_to_match.group("attr").strip()
+        val = _clean_migration_token(raw_attr, attr_from_to_match.group("new_val"))
+        attr = _normalize_log_attribute(raw_attr, val) or "version"
+        if entity and attr and val:
+            return [
+                Fact(
+                    entity=entity,
+                    entity_type=infer_entity_type(entity),
+                    attribute=attr,
+                    value=val,
+                    scope=scope,
+                    timestamp=resolved_ts,
+                    hedged=hedged,
+                    confidence=confidence,
+                    source=source,
+                    raw_text=stripped,
+                    extractor="rules",
+                )
+            ]
+
+    log_state_match = _LOG_STATE_OR_UPGRADE_PATTERN.match(stripped)
+    if log_state_match:
+        raw_entity = _strip_leading_fillers(log_state_match.group("entity"))
+        entity, scope = _extract_scope(stripped, raw_entity)
+        explicit_scope = log_state_match.group("scope")
+        if explicit_scope:
+            scope = "prod" if explicit_scope.lower() == "production" else explicit_scope.lower()
+        val = log_state_match.group("version").lstrip("vV")
+        attr = _normalize_log_attribute(log_state_match.group("tech"), val) or "version"
+        if entity and attr and val:
+            return [
+                Fact(
+                    entity=entity,
+                    entity_type=infer_entity_type(entity),
+                    attribute=attr,
+                    value=val,
+                    scope=scope,
+                    timestamp=resolved_ts,
+                    hedged=hedged,
+                    confidence=confidence,
+                    source=source,
+                    raw_text=stripped,
+                    extractor="rules",
+                )
+            ]
 
     tech_match = _TECH_VERSION_PATTERN.search(stripped) or _HEDGED_UPGRADE_PATTERN.search(stripped)
     if tech_match:

@@ -1739,7 +1739,7 @@ export default function App({ onReturnToLanding }: AppProps = {}) {
                       log: {
                         placeholder:
                           'Example: 2026-12-04 10:30:00 INFO Server-A migrated Python from 3.10 to 3.12',
-                        hint: 'Supports timestamped log lines (INFO/WARN/ERROR), KV updates (key=value), and failed-deploy rejection.',
+                        hint: 'One log line per row: YYYY-MM-DD HH:MM:SS LEVEL message (also supports legacy <date> deploy <entity> key=value).',
                         sample: '2026-12-04 10:30:00 INFO Server-A migrated Python from 3.10 to 3.12',
                         sampleSource: 'deploy_log',
                         sampleTs: '2026-12-04T10:30',
@@ -1878,12 +1878,12 @@ export default function App({ onReturnToLanding }: AppProps = {}) {
                     <input
                       type="checkbox"
                       checked={useLlm}
-                      disabled={inputType !== 'text'}
+                      disabled={inputType !== 'text' && inputType !== 'log'}
                       onChange={(e) => setUseLlm(e.target.checked)}
                     />
                     <span>
-                      {inputType === 'text'
-                        ? 'Use AI fact extraction when configured (deterministic rules always decide the outcome)'
+                      {inputType === 'text' || inputType === 'log'
+                        ? 'Use AI fact extraction when rules find no match (deterministic rules always decide the outcome)'
                         : `Dedicated deterministic ${inputType.toUpperCase()} parser active (deterministic rules always decide the outcome)`}
                     </span>
                   </label>
@@ -1894,6 +1894,12 @@ export default function App({ onReturnToLanding }: AppProps = {}) {
                     <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
                       Processing Result
                     </h2>
+                    {typeof lastDecisions[0]?.metadata?.log_summary === 'string' &&
+                      (lastDecisions[0]?.metadata?.log_batch_total_lines ?? 1) > 1 && (
+                        <pre className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 text-xs font-mono text-slate-700 dark:text-slate-300 whitespace-pre-wrap">
+                          {lastDecisions[0].metadata.log_summary}
+                        </pre>
+                      )}
                     {lastDecisions.map((dec, idx) => (
                       <DecisionSummaryCard
                         key={idx}
@@ -2414,6 +2420,7 @@ export default function App({ onReturnToLanding }: AppProps = {}) {
                     <option value="global">Global</option>
                     <option value="prod">Production</option>
                     <option value="staging">Staging</option>
+                    <option value="dev">Development</option>
                   </select>
                   <button
                     type="submit"
@@ -2486,11 +2493,23 @@ export default function App({ onReturnToLanding }: AppProps = {}) {
                                   key={idx}
                                   className="p-3.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 space-y-2.5 text-xs"
                                 >
-                                  <div className="flex items-center justify-between gap-2">
-                                    <span className="font-semibold text-slate-900 dark:text-slate-100">
-                                      {item.display_value || item.value}
-                                    </span>
-                                    <span className={`px-2 py-0.5 rounded-md font-semibold ${statusBadgeStyle(item.status)}`}>
+                                  <div className="flex items-start justify-between gap-2">
+                                    <div>
+                                      {(item.entity || item.attribute_label || item.attribute) && (
+                                        <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                                          {[
+                                            item.entity || ans.entity,
+                                            item.attribute_label || (item.attribute ? formatAttribute(item.attribute) : ''),
+                                          ]
+                                            .filter(Boolean)
+                                            .join(' · ')}
+                                        </div>
+                                      )}
+                                      <span className="font-semibold text-slate-900 dark:text-slate-100">
+                                        {item.display_value || item.value}
+                                      </span>
+                                    </div>
+                                    <span className={`px-2 py-0.5 rounded-md font-semibold shrink-0 ${statusBadgeStyle(item.status)}`}>
                                       {formatStatus(item.status)}
                                     </span>
                                   </div>

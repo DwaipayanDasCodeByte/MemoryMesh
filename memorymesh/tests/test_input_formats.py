@@ -50,7 +50,7 @@ def test_02_deployment_log_migration_and_kv_events(conn) -> None:
     assert facts[0].attribute == "python_version"
     assert facts[0].value == "3.12"
     assert facts[0].timestamp == "2026-12-04T10:30:00"
-    assert facts[0].extractor == "structured"
+    assert facts[0].extractor == "rules"
 
     # Seed baseline and replace via deployment log
     ingest(conn, "Server-A uses Python 3.10", "config_file", "2026-12-01T09:00:00", input_type="text", use_llm=False)

@@ -252,6 +252,8 @@ elif page == "1. Ingest":
         "csv": "server,environment,language,version\nServer A,production,Python,3.12\nServer B,staging,Node.js,22",
     }
     input_type = st.selectbox("Input Format", options=["text", "log", "json", "csv"])
+    if input_type == "log":
+        st.caption("One log line per row: YYYY-MM-DD HH:MM:SS LEVEL message (also supports legacy <date> deploy <entity> key=value).")
     with st.form("ingest_form"):
         raw_input = st.text_area(
             "Information Statement or Record",

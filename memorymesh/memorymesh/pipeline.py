@@ -8,7 +8,7 @@ from typing import Any, Optional
 
 from memorymesh._compat import parse_date
 
-from memorymesh.adapters import from_csv, from_json_config, from_log_line, from_text
+from memorymesh.adapters import LogLineOutcome, from_csv, from_json_config, from_log_line, from_text, parse_log_lines
 from memorymesh.config import (
     MANUAL_OVERRIDE_SOURCE,
     PLAN_MAX_CONFIDENCE,
@@ -473,6 +473,254 @@ def _apply_decision_in_tx(
     return decision
 
 
+def _build_log_batch_summary(
+    outcomes: list[LogLineOutcome],
+    decisions: list[Decision],
+) -> tuple[str, dict[str, Any]]:
+    action_counts: dict[str, int] = {}
+    stored_count = 0
+    for dec in decisions:
+        if dec.action in ("ADD", "REPLACE", "MODIFY", "COEXIST", "PLAN", "FLAG_CONFLICT"):
+            stored_count += 1
+            action_counts[dec.action] = action_counts.get(dec.action, 0) + 1
+    skipped_count = sum(1 for o in outcomes if o.status == "skipped")
+    no_fact_count = sum(1 for o in outcomes if o.status == "no_fact")
+    error_outcomes = [o for o in outcomes if o.status == "error"]
+
+    action_detail = ", ".join(f"{cnt} {act}" for act, cnt in action_counts.items())
+    parts = [f"{len(outcomes)} line{'s' if len(outcomes) != 1 else ''} processed:"]
+    parts.append(f"  {stored_count} stored ({action_detail})" if action_detail else f"  {stored_count} stored")
+    if no_fact_count:
+        parts.append(f"  {no_fact_count} skipped (no extractable fact)")
+    if skipped_count:
+        parts.append(f"  {skipped_count} ignored (DEBUG filtered)")
+    if error_outcomes:
+        err_preview = "; ".join(o.error_message or f"Line {o.line_number}" for o in error_outcomes)
+        parts.append(f"  {len(error_outcomes)} failed validation ({err_preview})")
+
+    counts = {
+        "total_lines": len(outcomes),
+        "stored": stored_count,
+        "no_fact": no_fact_count,
+        "skipped_debug": skipped_count,
+        "errors": len(error_outcomes),
+        "actions": action_counts,
+    }
+    return "\n".join(parts), counts
+
+
+def _ingest_log_batch(
+    conn: sqlite3.Connection,
+    raw_str: str,
+    source: str,
+    timestamp: str,
+    use_llm: bool,
+) -> list[Decision]:
+    """Process single or multi-line deployment/application logs line by line cleanly."""
+    try:
+        outcomes = parse_log_lines(
+            raw_str,
+            source=source,
+            fallback_timestamp=timestamp,
+            use_llm=use_llm,
+        )
+    except Exception as exc:  # noqa: BLE001
+        is_security = "manual_override" in str(exc).lower()
+        err_decision = Decision(
+            action="REJECT",
+            rule_id="SECURITY_REJECT" if is_security else "INPUT_ERROR",
+            reason=str(exc) if is_security else f"Malformed log input: {exc}",
+            extractor="rules",
+        )
+        err_decision.decision_id = log_decision(
+            conn,
+            timestamp=timestamp,
+            input_text=raw_str,
+            action=err_decision.action,
+            rule_id=err_decision.rule_id,
+            reason=err_decision.reason,
+            extractor=err_decision.extractor,
+            metadata={"source": source, "input_type": "log"},
+        )
+        return [err_decision]
+
+    decisions: list[Decision] = []
+    trust = get_source_trust(source)
+    try:
+        conn.execute("BEGIN")
+        for outcome in outcomes:
+            line_ts = outcome.timestamp or timestamp
+
+            if outcome.status == "error":
+                err_msg = outcome.error_message or f"Line {outcome.line_number}: Invalid log line"
+                err_meta: dict[str, Any] = {
+                    "input_type": "log",
+                    "source": source,
+                    "line_number": outcome.line_number,
+                    "log_status": "error",
+                }
+                err_dec = Decision(
+                    action="REJECT",
+                    rule_id="INPUT_ERROR",
+                    reason=err_msg,
+                    extractor=outcome.extractor,
+                    metadata=err_meta,
+                )
+                err_dec.decision_id = log_decision(
+                    conn,
+                    timestamp=timestamp,
+                    input_text=outcome.raw_line,
+                    action=err_dec.action,
+                    rule_id=err_dec.rule_id,
+                    reason=err_dec.reason,
+                    extractor=err_dec.extractor,
+                    metadata=err_meta,
+                    commit=False,
+                )
+                decisions.append(err_dec)
+                continue
+
+            if outcome.status in ("skipped", "no_fact"):
+                replay = _check_idempotent_replay(conn, outcome.raw_line, line_ts, source)
+                if replay is not None:
+                    decisions.append(replay)
+                    continue
+
+                empty_fact = Fact(
+                    entity=None,
+                    attribute=None,
+                    value=None,
+                    scope="global",
+                    timestamp=line_ts,
+                    hedged=False,
+                    confidence=0.0,
+                    source=source,
+                    raw_text=outcome.raw_line,
+                    extractor=outcome.extractor,
+                )
+                dec = decide(empty_fact, [])
+                note = outcome.note or (
+                    f"Line {outcome.line_number}: Skipped DEBUG log line"
+                    if outcome.status == "skipped"
+                    else "No fact in log message"
+                )
+                dec.reason = f"{note} (Timestamp taken from log line)"
+                dec.metadata = {
+                    **(dec.metadata or {}),
+                    "input_type": "log",
+                    "line_number": outcome.line_number,
+                    "log_status": outcome.status,
+                    "log_level": outcome.level,
+                    "timestamp_source": "Timestamp taken from log line",
+                }
+                decisions.append(_apply_decision_in_tx(conn, empty_fact, None, dec))
+                continue
+
+            # outcome.status == "fact"
+            replay = _check_idempotent_replay(conn, outcome.raw_line, line_ts, source)
+            if replay is not None:
+                decisions.append(replay)
+                continue
+
+            for fact in outcome.facts:
+                if (
+                    (fact.source or "").strip().lower() == MANUAL_OVERRIDE_SOURCE
+                    or fact.extractor == "manual"
+                    or fact.is_manual_override
+                ):
+                    raise ValueError("Automated extraction attempted to produce a manual_override record.")
+
+                fact.source = source
+                fact.is_manual_override = False
+                fact.timestamp = fact.timestamp or line_ts
+                fact.raw_text = outcome.raw_line
+                if fact.attribute:
+                    fact.attribute = normalize_attribute(fact.attribute)
+
+                if (
+                    not fact.entity
+                    or not fact.attribute
+                    or not fact.value
+                    or fact.entity.strip().lower() == "unknown"
+                ):
+                    dec = decide(fact, [])
+                    dec.reason = f"{outcome.note or 'No fact in log message'} (Timestamp taken from log line)"
+                    dec.metadata = {
+                        **(dec.metadata or {}),
+                        "input_type": "log",
+                        "line_number": outcome.line_number,
+                        "log_status": "no_fact",
+                        "log_level": outcome.level,
+                        "timestamp_source": "Timestamp taken from log line",
+                    }
+                    decisions.append(_apply_decision_in_tx(conn, fact, None, dec))
+                    continue
+
+                entity_id, entity_trace = _resolve_contextual_entity(conn, fact)
+                candidates = get_candidate_memories(conn, entity_id=entity_id, attribute=fact.attribute)
+                historical = get_historical_memories(
+                    conn,
+                    entity_id=entity_id,
+                    attribute=fact.attribute,
+                    scope=(fact.scope or "global").lower(),
+                )
+
+                old_mismatch_warning: Optional[str] = None
+                if outcome.old_value:
+                    cur_scope = (fact.scope or "global").lower()
+                    cur_candidates = [
+                        c
+                        for c in candidates
+                        if c.status == "current" and (c.scope or "global").lower() == cur_scope
+                    ]
+                    if cur_candidates:
+                        old_norm = normalize_value(outcome.old_value.lstrip("vV") if outcome.old_value[:1].lower() == "v" and outcome.old_value[1:2].isdigit() else outcome.old_value)
+                        if all(c.value_normalized != old_norm for c in cur_candidates):
+                            old_mismatch_warning = (
+                                f"Log states old value {outcome.old_value}, but memory had {cur_candidates[0].value}"
+                            )
+
+                dec = decide(fact, candidates, source_trust=trust, historical_records=historical)
+                if old_mismatch_warning and old_mismatch_warning not in dec.warnings:
+                    dec.warnings.append(old_mismatch_warning)
+                if "Timestamp taken from log line" not in dec.reason:
+                    dec.reason = f"{dec.reason} (Timestamp taken from log line)"
+
+                dec.metadata = {
+                    **(dec.metadata or {}),
+                    "input_type": "log",
+                    "line_number": outcome.line_number,
+                    "log_level": outcome.level,
+                    "log_status": "fact",
+                    "timestamp_source": "Timestamp taken from log line",
+                    "entity_resolution": entity_trace,
+                }
+                if outcome.old_value:
+                    dec.metadata["stated_old_value"] = outcome.old_value
+
+                decisions.append(_apply_decision_in_tx(conn, fact, entity_id, dec))
+
+        summary_text, summary_counts = _build_log_batch_summary(outcomes, decisions)
+        if decisions:
+            decisions[0].metadata = {
+                **(decisions[0].metadata or {}),
+                "log_summary": summary_text,
+                "log_summary_counts": summary_counts,
+                "log_batch_total_lines": len(outcomes),
+            }
+            if decisions[0].decision_id is not None:
+                conn.execute(
+                    "UPDATE decision_log SET metadata_json = ? WHERE id = ?",
+                    (json.dumps(decisions[0].metadata, default=str), decisions[0].decision_id),
+                )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+    return decisions
+
+
 def ingest(
     conn: sqlite3.Connection,
     raw_input: str | dict[str, Any],
@@ -483,6 +731,7 @@ def ingest(
 ) -> list[Decision]:
     """Ingest raw input, extract facts, decide actions, and commit transactionally."""
     raw_str = json.dumps(raw_input) if isinstance(raw_input, dict) else str(raw_input)
+    err_extractor = "structured" if input_type in ("json", "csv") else "rules"
 
     # Security rule: automated ingestion may never impersonate manual_override
     if (source or "").strip().lower() == MANUAL_OVERRIDE_SOURCE:
@@ -490,7 +739,7 @@ def ingest(
             action="REJECT",
             rule_id="SECURITY_REJECT",
             reason="Automated ingestion cannot impersonate 'manual_override'. Use the dedicated Manual Entry workflow.",
-            extractor="structured" if input_type != "text" else "rules",
+            extractor=err_extractor,
         )
         sec_decision.decision_id = log_decision(
             conn,
@@ -511,7 +760,7 @@ def ingest(
             action="REJECT",
             rule_id="INPUT_ERROR",
             reason=f"Malformed timestamp '{timestamp}': {exc}",
-            extractor="structured" if input_type != "text" else "rules",
+            extractor=err_extractor,
         )
         err_decision.decision_id = log_decision(
             conn,
@@ -525,13 +774,22 @@ def ingest(
         )
         return [err_decision]
 
+    if input_type == "log" and not isinstance(raw_input, dict):
+        return _ingest_log_batch(
+            conn=conn,
+            raw_str=raw_str,
+            source=source,
+            timestamp=timestamp,
+            use_llm=use_llm,
+        )
+
     try:
         if input_type == "json" or isinstance(raw_input, dict):
             facts = from_json_config(raw_input, source=source, timestamp=timestamp)
         elif input_type == "csv":
             facts = from_csv(raw_str, source=source, timestamp=timestamp)
         elif input_type == "log":
-            facts = from_log_line(raw_str, source=source, fallback_timestamp=timestamp)
+            facts = from_log_line(raw_str, source=source, fallback_timestamp=timestamp, use_llm=use_llm)
         elif input_type == "text":
             facts = from_text(raw_str, source=source, timestamp=timestamp, use_llm=use_llm)
         else:
@@ -548,7 +806,7 @@ def ingest(
                 if is_security
                 else f"Malformed {input_type} input: {exc}"
             ),
-            extractor="structured" if input_type != "text" else "rules",
+            extractor=err_extractor,
         )
         err_decision.decision_id = log_decision(
             conn,

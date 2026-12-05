@@ -1,5 +1,6 @@
 """Temporal reasoning queries: get_current, get_as_of, get_history, and entity timeline."""
 
+import calendar
 import re
 import sqlite3
 from datetime import datetime, timezone
@@ -23,7 +24,7 @@ def _parse_dt(ts: str) -> datetime:
 
 
 def parse_as_of_date(conn: sqlite3.Connection, date_str: str) -> datetime:
-    """Parse a full date or month name (like 'March') into a query timestamp."""
+    """Parse a full date, YYYY-MM, Month YYYY, or month name (like 'March') into a query timestamp."""
     cleaned = date_str.strip()
     if re.fullmatch(rf"(?:{_MONTH_NAMES})", cleaned, re.IGNORECASE):
         row = conn.execute(
@@ -33,9 +34,25 @@ def parse_as_of_date(conn: sqlite3.Connection, date_str: str) -> datetime:
         parsed = parse_date(f"{cleaned} 15 {ref_year}")
         return parsed.replace(hour=23, minute=59, second=59)
 
+    ym_match = re.fullmatch(r"(\d{4})-(\d{2})", cleaned)
+    if ym_match:
+        year, month = int(ym_match.group(1)), int(ym_match.group(2))
+        last_day = calendar.monthrange(year, month)[1]
+        return datetime(year, month, last_day, 23, 59, 59)
+
+    my_match = re.fullmatch(rf"({_MONTH_NAMES})\s+(\d{{4}})", cleaned, re.IGNORECASE)
+    if my_match:
+        month_name, year_str = my_match.group(1), my_match.group(2)
+        year = int(year_str)
+        month = parse_date(f"{month_name} 1 {year}").month
+        last_day = calendar.monthrange(year, month)[1]
+        return datetime(year, month, last_day, 23, 59, 59)
+
     dt = _parse_dt(cleaned)
-    # If date-only string like "2026-03-15", treat as end-of-day so facts from that date match
-    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", cleaned):
+    # If date-only string like "2026-03-15" or "June 10, 2026", treat as end-of-day so facts from that date match
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", cleaned) or re.fullmatch(
+        rf"(?:{_MONTH_NAMES})\s+\d{{1,2}},?\s+\d{{4}}", cleaned, re.IGNORECASE
+    ):
         dt = dt.replace(hour=23, minute=59, second=59)
     return dt
 
